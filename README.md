@@ -1,5 +1,7 @@
 # fiverb — reverb in five dimensions
 
+![The Fiverb interface: five sliders, each between two extremes, with the "Late Chapel" preset loaded](docs/screenshot.png)
+
 Fiverb is an attempt at a new, more artistic way to design reverb. Instead of setting technical
 parameters (filter frequencies, pre-delays, diffusion amounts) you **describe the space around
 you**. Each of the five controls sits between two opposite extremes a listener would recognise:
@@ -57,6 +59,8 @@ source/
 tests/
   render.cpp            offline renderer (no host needed)
   measure.py            checks that every control does what it promises
+docs/
+  screenshot.png        the interface, as shown above
 ```
 
 The engine has no JUCE dependency. All the "what does Velvet mean in Hz" decisions live in one
