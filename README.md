@@ -1,0 +1,106 @@
+# fiverb — reverb in five dimensions
+
+Fiverb is an attempt at a new, more artistic way to design reverb. Instead of setting technical
+parameters (filter frequencies, pre-delays, diffusion amounts) you **describe the space around
+you**. Each of the five controls sits between two opposite extremes a listener would recognise:
+
+| Dimension | From → To            | What you hear                                              |
+|-----------|----------------------|------------------------------------------------------------|
+| Space     | Closet → Cathedral   | How big the room is and how long the sound hangs in the air |
+| Surface   | Velvet → Glass       | What the walls are made of: dark and warm, or bright and cold |
+| Distance  | Near → Far           | Where you stand: whispered in your ear, or the back row     |
+| Texture   | Mist → Gravel        | A seamless cloud, or a grainy tail with echoes you can pick out |
+| Motion    | Frozen → Breathing   | Perfectly still, or a tail that slowly drifts and swirls    |
+
+Two rules for the whole project:
+
+1. **Every setting sounds good.** Any combination of the five should be usable on a real mix.
+2. **Controls keep their promise.** Each slider does what its words say, and nothing else.
+   This is checked by measurement, not by ear alone (see *Tests*).
+
+## Build (Windows, Visual Studio 2022)
+
+Requirements: Visual Studio 2022 with *Desktop development with C++*, CMake ≥ 3.22 (bundled with
+VS), Git. JUCE 8 is downloaded automatically on the first configure.
+
+```powershell
+cd D:\Projects\Fiverb
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --target Fiverb_VST3 Fiverb_Standalone
+```
+
+Outputs:
+
+- VST3: `build\Fiverb_artefacts\Release\VST3\Fiverb.vst3` — copy it to
+  `C:\Program Files\Common Files\VST3\` and rescan in your DAW.
+- Standalone app: `build\Fiverb_artefacts\Release\Standalone\Fiverb.exe`
+
+You can also just open the folder in Visual Studio (*File → Open → Folder*) and let it pick up
+`CMakeLists.txt`.
+
+## Project layout
+
+```
+source/
+  dsp/Dimensions.h      the five dimensions → technical engine settings (the creative core)
+  dsp/FiverbEngine.*    the reverb: pre-delay, early reflections, diffuser, 16-line FDN
+  dsp/DspBlocks.h       delay lines, allpasses, filters
+  PluginProcessor.*     JUCE wrapper: parameters, presets, bypass, state
+  PluginEditor.*        the interface: five sliders with icons, presets, the room in words
+  Presets.h             factory presets (places, not settings)
+  ui/Icons.h            the ten extreme icons (SVG)
+tests/
+  render.cpp            offline renderer (no host needed)
+  measure.py            checks that every control does what it promises
+```
+
+The engine has no JUCE dependency. All the "what does Velvet mean in Hz" decisions live in one
+function, `mapDimensions()` in `source/dsp/Dimensions.h` — that is the file to tune.
+
+## How the engine works
+
+- **Space** scales the delay network (room size), the decay time (0.2 s → 10 s), the spread of the
+  early reflections and the base pre-delay. Loudness is normalised so a bigger room feels bigger
+  without jumping out in level.
+- **Surface** sets frequency-dependent absorption inside the feedback loop (high frequencies die
+  faster on velvet), plus a warm low shelf or a clean low-cut on the reverb. The mid-range decay
+  time is held constant, so Surface changes colour, not length.
+- **Distance** balances dry against reverb, shortens the pre-delay as you move away, shifts the
+  early/late balance and adds a little air loss to the dry sound.
+- **Texture** controls diffusion and, uniquely, the mixing angle of the feedback network: a fully
+  dense Hadamard mix for Mist, a sparse rotation for Gravel. Every angle is orthogonal, so the
+  reverb is stable at any setting.
+- **Motion** modulates the delay lines with slow sine LFOs and random drift. A tiny floor of
+  movement at Frozen prevents metallic ringing without being audible as pitch movement.
+
+Honest coupling: a bigger space is a little darker (air absorption) and puts you a little farther
+away, as real halls do.
+
+## Tests
+
+```powershell
+cmake --build build --config Release --target fiverb_render
+python tests\measure.py build\Release\fiverb_render.exe
+```
+
+(`pip install numpy scipy` first.) The script renders impulse responses and test signals and
+checks, for each dimension, that the property it promises changes monotonically and audibly:
+RT60 for Space, spectral centroid and HF/LF decay ratio for Surface, direct-to-reverb ratio and
+pre-delay for Distance, echo density for Texture, pitch spread for Motion. It also checks all 16
+extreme corners (at maximum distance) for stability, full-automation stress for clicks, and sample-rate independence.
+
+Current results (48 kHz):
+
+| Check | Closet/Velvet/Near/Mist/Frozen → … → Cathedral/Glass/Far/Gravel/Breathing |
+|---|---|
+| RT60 (s) | 0.18 · 0.38 · 0.93 · 2.6 · 7.7 |
+| Tail brightness (Hz) | 684 · 3400 · 4550 · 5200 · 5660 |
+| Direct-to-reverb (dB) | 21 · 15.6 · 9.7 · 3.5 · −3.2 |
+| Echo density | 0.93 · 0.88 · 0.77 · 0.61 · 0.40 |
+| Pitch movement (Hz on a 1 kHz tone) | 0.14 · 0.22 · 1.9 · 3.8 · 4.6 |
+
+## Parameters for automation
+
+Stable IDs (never rename): `space`, `surface`, `distance`, `texture`, `motion` (0–100),
+`wetOnly` (send mode: no dry signal), `bypass`. Hosts display values with words, e.g.
+`78 · Cathedral`.

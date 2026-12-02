@@ -1,0 +1,9 @@
+build/
+out/
+cmake-build-*/
+.vs/
+.vscode/
+*.user
+*.f32
+__pycache__/
+CMakeUserPresets.json

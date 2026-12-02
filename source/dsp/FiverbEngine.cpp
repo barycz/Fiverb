@@ -1,0 +1,333 @@
+#include "FiverbEngine.h"
+
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+ #include <xmmintrin.h>
+ #define FIVERB_HAS_SSE 1
+#endif
+
+namespace fiverb
+{
+
+namespace
+{
+    // FDN delay lengths at sizeScale = 1, in milliseconds. Irregular spacing avoids
+    // coinciding modes; the spread (23..92 ms) gives a dense, even late tail.
+    constexpr float kLineMs[Engine::kLines] = {
+        23.1f, 25.9f, 28.3f, 31.7f, 34.3f, 37.9f, 41.3f, 45.1f,
+        49.7f, 53.9f, 59.3f, 64.1f, 70.3f, 76.9f, 83.3f, 91.7f
+    };
+
+    constexpr float kDiffuserMs[2][Engine::kDiffusers] = {
+        { 4.71f, 3.59f, 12.73f, 9.31f },
+        { 4.97f, 3.83f, 13.31f, 8.87f }
+    };
+
+    constexpr float kErDiffuserMs[2][2] = { { 1.31f, 2.93f }, { 1.73f, 3.37f } };
+
+    // Walsh sign patterns (rows of a 16x16 Hadamard matrix) — mutually orthogonal.
+    inline float walsh (int row, int i)
+    {
+        int bits = row & i, parity = 0;
+        while (bits) { parity ^= (bits & 1); bits >>= 1; }
+        return parity ? -1.0f : 1.0f;
+    }
+
+    struct WalshTables
+    {
+        float outL[Engine::kLines], outR[Engine::kLines], inR[Engine::kLines];
+        WalshTables()
+        {
+            for (int i = 0; i < Engine::kLines; ++i)
+            {
+                outL[i] = walsh (2, i);
+                outR[i] = walsh (5, i);
+                inR[i]  = walsh (1, i);
+            }
+        }
+    };
+    const WalshTables kWalsh;
+
+    struct DenormalGuard
+    {
+       #if FIVERB_HAS_SSE
+        unsigned int old;
+        DenormalGuard() : old (_mm_getcsr()) { _mm_setcsr (old | 0x8040); } // FTZ | DAZ
+        ~DenormalGuard() { _mm_setcsr (old); }
+       #endif
+    };
+}
+
+void Engine::prepare (double sampleRate, int /*maxBlockSize*/)
+{
+    fs  = sampleRate;
+    fsF = (float) sampleRate;
+    smoothCoeff = 1.0f - std::exp (-(float) kSubBlock / (0.12f * fsF));
+
+    auto ms = [this] (float m) { return (int) std::ceil (m * 0.001f * fsF); };
+    const int modHeadroom = (int) std::ceil (2.0f * 61.0f * fsF / 48000.0f) + 8;
+
+    for (int c = 0; c < 2; ++c)
+    {
+        preDelay[c].prepare (ms (60.0f));
+        erLine[c].prepare (ms (130.0f));
+        for (int k = 0; k < kDiffusers; ++k) diffuser[c][k].prepare (ms (16.0f));
+        for (int k = 0; k < 2; ++k)          erDiffuser[c][k].prepare (ms (5.0f));
+    }
+
+    for (int i = 0; i < kLines; ++i)
+        lines[i].prepare (ms (kLineMs[i] * 1.75f) + modHeadroom);
+
+    // Deterministic early-reflection pattern, different for left and right.
+    for (int c = 0; c < 2; ++c)
+    {
+        Rng r; r.state = c == 0 ? 0x9E3779B9u : 0x7F4A7C15u;
+        for (int k = 0; k < kErTaps; ++k)
+        {
+            // Spread taps over the window with jitter, slightly denser towards the start.
+            const float slot = ((float) k + 0.5f + 0.4f * r.next()) / (float) kErTaps;
+            erFrac[c][k] = 0.04f + 0.96f * std::pow (std::clamp (slot, 0.0f, 1.0f), 1.25f);
+            erSign[c][k] = r.next() >= 0.0f ? 1.0f : -1.0f;
+        }
+    }
+
+    for (int i = 0; i < kLines; ++i)
+    {
+        lfoPhase[i]   = 2.0f * kPi * std::fmod (0.618034f * (float) i, 1.0f);
+        lfoRateMul[i] = 0.71f + 0.58f * std::fmod (0.381966f * (float) (i * 7 + 3), 1.0f);
+    }
+
+    reset();
+}
+
+void Engine::reset()
+{
+    for (int c = 0; c < 2; ++c)
+    {
+        preDelay[c].reset(); erLine[c].reset();
+        for (auto& d : diffuser[c])   d.reset();
+        for (auto& d : erDiffuser[c]) d.reset();
+        erTone[c].reset(); wetLowCut[c].reset(); wetShelf[c].reset(); dryLp[c].reset();
+    }
+    for (int i = 0; i < kLines; ++i) { lines[i].reset(); absorb[i].reset(); drift[i] = driftTarget[i] = 0.0f; }
+    rng.state = 0x2545F491u;
+    firstBlock = true;
+}
+
+void Engine::snapToTarget()
+{
+    smoothed = target;
+    updateSettings (true);
+}
+
+void Engine::updateSettings (bool snap)
+{
+    if (! snap)
+    {
+        const float k = smoothCoeff;
+        smoothed.space    += (target.space    - smoothed.space)    * k;
+        smoothed.surface  += (target.surface  - smoothed.surface)  * k;
+        smoothed.distance += (target.distance - smoothed.distance) * k;
+        smoothed.texture  += (target.texture  - smoothed.texture)  * k;
+        smoothed.motion   += (target.motion   - smoothed.motion)   * k;
+    }
+
+    settings = mapDimensions (smoothed);
+    const auto& e = settings;
+    const int n = kSubBlock;
+    const float sPerMs = fsF * 0.001f;
+
+    // Distance / timing
+    preDelaySamples.setTarget (std::max (2.0f, e.preDelayMs * sPerMs), n, snap);
+    erWindowSamples.setTarget (e.erWindowMs * sPerMs, n, snap);
+
+    // Early reflection taps: blend from many soft taps (Mist) to a few strong ones (Gravel),
+    // keeping the total energy constant.
+    for (int c = 0; c < 2; ++c)
+    {
+        float g[kErTaps], energy = 0.0f;
+        for (int k = 0; k < kErTaps; ++k)
+        {
+            const float base   = 1.0f - 0.65f * erFrac[c][k];
+            const float sparse = (k % 4 == 1) ? 2.0f : 0.0f;
+            const float w      = detail::lerp (1.0f, sparse, e.erSparsity);
+            g[k] = erSign[c][k] * base * w;
+            energy += g[k] * g[k];
+        }
+        const float norm = energy > 0.0f ? 1.0f / std::sqrt (energy) : 0.0f;
+        for (int k = 0; k < kErTaps; ++k)
+            erTapGain[c][k].setTarget (g[k] * norm, n, snap);
+
+        erTone[c].set (e.erToneHz, fsF);
+        wetLowCut[c].setHighpass (e.wetLowCutHz, 0.707f, fsF);
+        wetShelf[c].setLowShelf (250.0f, e.wetLowShelfDb, fsF);
+        dryLp[c].set (7000.0f, fsF);
+    }
+
+    diffuserScale.setTarget (0.35f + 0.65f * std::min (1.0f, e.sizeScale), n, snap);
+
+    // FDN: loop gains from RT60, absorption shelves from the HF/LF decay ratio.
+    const float depth = e.modDepthSamples48k * fsF / 48000.0f;
+    modDepth.setTarget (depth, n, snap);
+    const float rtHigh = e.rt60LowSec * std::max (0.02f, e.hfRatio);
+    for (int i = 0; i < kLines; ++i)
+    {
+        const float len = kLineMs[i] * e.sizeScale * sPerMs;
+        lineLength[i].setTarget (len, n, snap);
+        const float effLen = len + depth;           // average delay including modulation bias
+        const float gLow  = std::pow (10.0f, -3.0f * effLen / (e.rt60LowSec * fsF));
+        const float gHigh = std::pow (10.0f, -3.0f * effLen / (rtHigh * fsF));
+        absorb[i].set (std::min (1.0f, gHigh / gLow), e.dampFreqHz, fsF);
+        // The shelf already takes a little off the mids; compensate so Surface changes the
+        // colour of the tail, not its length. Clamped well below 1 to guarantee stability.
+        lineGain[i].setTarget (std::min (0.9995f, gLow / absorb[i].magnitudeAt (500.0f, fsF)), n, snap);
+    }
+
+    cosA = std::cos (e.mixAngle);
+    sinA = std::sin (e.mixAngle);
+
+    // Levels
+    float wet = e.wetGain;
+    if (wetOnly)
+    {
+        // Send/aux use: no dry signal, and the return stays at a usable level.
+        // Distance still shapes pre-delay and the early/late balance.
+        const float dEff = smoothed.distance + 0.10f * smoothed.space * (1.0f - smoothed.distance);
+        wet = detail::dbToGain (-4.0f * (1.0f - dEff));
+    }
+    dryGain.setTarget (wetOnly ? 0.0f : e.dryGain, n, snap);
+    wetGain.setTarget (wet, n, snap);
+    erGain.setTarget (e.erGain, n, snap);
+    tailNorm.setTarget (e.tailNorm, n, snap);
+    dryAir.setTarget (e.dryAirAmount, n, snap);
+}
+
+void Engine::process (const float* inL, const float* inR, float* outL, float* outR, int numSamples)
+{
+    DenormalGuard guard;
+
+    if (firstBlock)
+    {
+        smoothed = target;
+        updateSettings (true);
+        firstBlock = false;
+    }
+
+    int pos = 0;
+    while (pos < numSamples)
+    {
+        const int n = std::min (kSubBlock, numSamples - pos);
+        updateSettings (false);
+        processSubBlock (inL + pos, inR + pos, outL + pos, outR + pos, n);
+        pos += n;
+    }
+}
+
+void Engine::processSubBlock (const float* inL, const float* inR, float* outL, float* outR, int n)
+{
+    const auto& e = settings;
+    const float sPerMs = fsF * 0.001f;
+
+    // Slow random drift for Motion, updated once per sub-block.
+    const float driftAlpha = 1.0f - std::exp (-(float) kSubBlock * 2.0f * e.modRateHz / fsF);
+    for (int i = 0; i < kLines; ++i)
+    {
+        drift[i] += (driftTarget[i] - drift[i]) * driftAlpha;
+        if (std::abs (driftTarget[i] - drift[i]) < 0.1f)
+            driftTarget[i] = rng.next();
+    }
+
+    const float phaseInc = 2.0f * kPi * e.modRateHz / fsF;
+    const float rnd = e.modRandom;
+
+    float x[kLines], y[kLines];
+
+    for (int s = 0; s < n; ++s)
+    {
+        const float in[2] = { inL[s], inR[s] };
+
+        // ---- Pre-delay -------------------------------------------------------------
+        const float pd = preDelaySamples.next();
+        float pre[2];
+        for (int c = 0; c < 2; ++c)
+        {
+            preDelay[c].push (in[c]);
+            pre[c] = preDelay[c].read (pd);
+        }
+
+        // ---- Early reflections -----------------------------------------------------
+        const float win = erWindowSamples.next();
+        float er[2];
+        for (int c = 0; c < 2; ++c)
+        {
+            // Slight cross-feed so each side hears the whole source.
+            erLine[c].push (0.75f * pre[c] + 0.25f * pre[1 - c]);
+            float acc = 0.0f;
+            for (int k = 0; k < kErTaps; ++k)
+                acc += erTapGain[c][k].next() * erLine[c].read (erFrac[c][k] * win);
+            for (int k = 0; k < 2; ++k)
+                acc = erDiffuser[c][k].process (acc, kErDiffuserMs[c][k] * sPerMs, e.erDiffusion);
+            er[c] = erTone[c].process (acc);
+        }
+
+        // ---- Input diffuser --------------------------------------------------------
+        const float dScale = diffuserScale.next();
+        float dif[2];
+        for (int c = 0; c < 2; ++c)
+        {
+            float v = pre[c];
+            for (int k = 0; k < kDiffusers; ++k)
+                v = diffuser[c][k].process (v, kDiffuserMs[c][k] * sPerMs * dScale, e.diffusion);
+            dif[c] = v;
+        }
+
+        // ---- FDN -------------------------------------------------------------------
+        const float depth = modDepth.next();
+        for (int i = 0; i < kLines; ++i)
+        {
+            lfoPhase[i] += phaseInc * lfoRateMul[i];
+            if (lfoPhase[i] > 2.0f * kPi) lfoPhase[i] -= 2.0f * kPi;
+            const float mod = depth * (1.0f + (1.0f - rnd) * std::sin (lfoPhase[i]) + rnd * drift[i]);
+            x[i] = lines[i].read (lineLength[i].next() + mod);
+            y[i] = absorb[i].process (x[i]) * lineGain[i].next();
+        }
+
+        float tail[2] = { 0.0f, 0.0f };
+        for (int i = 0; i < kLines; ++i)
+        {
+            tail[0] += kWalsh.outL[i] * y[i];
+            tail[1] += kWalsh.outR[i] * y[i];
+        }
+        tail[0] *= 0.25f;
+        tail[1] *= 0.25f;
+
+        // Variable-angle butterfly network: orthogonal for every angle.
+        for (int h = 1; h < kLines; h <<= 1)
+            for (int j = 0; j < kLines; j += h << 1)
+                for (int k = j; k < j + h; ++k)
+                {
+                    const float a = y[k], b = y[k + h];
+                    y[k]     = cosA * a + sinA * b;
+                    y[k + h] = sinA * a - cosA * b;
+                }
+
+        for (int i = 0; i < kLines; ++i)
+            lines[i].push (y[i] + 0.25f * (dif[0] + kWalsh.inR[i] * dif[1]));
+
+        // ---- Output ----------------------------------------------------------------
+        const float tn = tailNorm.next(), eg = erGain.next(), wg = wetGain.next();
+        const float dg = dryGain.next(), air = dryAir.next();
+        float out[2];
+        for (int c = 0; c < 2; ++c)
+        {
+            float wet = tail[c] * tn + er[c] * eg;
+            wet = wetShelf[c].process (wetLowCut[c].process (wet)) * wg;
+            const float lp = dryLp[c].process (in[c]);
+            const float dry = in[c] + air * (lp - in[c]);
+            out[c] = dry * dg + wet;
+        }
+        outL[s] = out[0];
+        outR[s] = out[1];
+    }
+}
+
+} // namespace fiverb
