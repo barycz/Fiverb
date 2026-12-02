@@ -18,16 +18,21 @@ Two rules for the whole project:
 2. **Controls keep their promise.** Each slider does what its words say, and nothing else.
    This is checked by measurement, not by ear alone (see *Tests*).
 
-## Build (Windows, Visual Studio 2022)
+## Build (Windows, Visual Studio)
 
-Requirements: Visual Studio 2022 with *Desktop development with C++*, CMake ≥ 3.22 (bundled with
-VS), Git. JUCE 8 is downloaded automatically on the first configure.
+Requirements: Visual Studio 2022 or newer (tested with 2022 and 2026) with *Desktop development
+with C++*, CMake ≥ 3.22 (bundled with VS), Git. JUCE 8 is downloaded automatically on the first
+configure.
 
 ```powershell
 cd D:\Projects\Fiverb
-cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake -B build -A x64
 cmake --build build --config Release --target Fiverb_VST3 Fiverb_Standalone
 ```
+
+CMake uses the newest Visual Studio it finds. To pick a specific one, add `-G` to the first
+command, e.g. `-G "Visual Studio 17 2022"` or `-G "Visual Studio 18 2026"` (the 2026 generator
+needs a CMake recent enough to know it, such as the one bundled with VS 2026).
 
 Outputs:
 
