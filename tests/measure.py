@@ -92,6 +92,24 @@ def mod_spread(x, fs=FS):
     return float(np.sqrt((spec[band] * (f[band] - 1000) ** 2).sum() / spec[band].sum()))
 
 
+def slow_pitch_drift(x, fs=FS):
+    """Steady 1 kHz tone through the reverb: how far the tone's centre frequency wanders
+    (Hz, std) when tracked in 0.5 s windows. Fast beating between closely spaced partials
+    (chorus richness) averages out over 0.5 s; a slow sharp-and-flat sway (vibrato, seasick
+    drift) does not. Calibration: a single tone with vibrato scores ~1.0 x its spread
+    (see mod_spread); a static chorus cloud with no movement at all scores ~0.3-0.45."""
+    m = x[int(2.0 * fs):].mean(axis=1)
+    n, hop = int(0.5 * fs), 512
+    w = np.hanning(n)
+    f = np.fft.rfftfreq(n, 1 / fs)
+    band = np.abs(f - 1000) < 80
+    cents = []
+    for i in range(0, len(m) - n, hop):
+        p = np.abs(np.fft.rfft(m[i:i + n] * w))[band] ** 2
+        cents.append((f[band] * p).sum() / p.sum())
+    return float(np.std(cents))
+
+
 def drr_db(ir, fs=FS):
     x = ir.mean(axis=1)
     n = int(0.0005 * fs)
@@ -149,7 +167,13 @@ check("echo density falls (sparser, grainier)", [echo_density(x) for x in irs], 
 
 print("\nMOTION  Frozen -> Breathing")
 xs = [render(with_(motion=m, space=0.7), sig="sine", seconds=6) for m in STEPS]
-check("pitch movement (Hz spread around a 1 kHz tone) rises", [mod_spread(x) for x in xs], min_range=3.0)
+check("movement (Hz spread around a 1 kHz tone) rises", [mod_spread(x) for x in xs], min_range=3.0)
+ratios = []
+for m in (0.75, 1.0):
+    x = render(with_(motion=m, space=0.7), sig="sine", seconds=12)
+    ratios.append(slow_pitch_drift(x) / mod_spread(x))
+check_bound("moves without vibrato: slow pitch drift < 35% of the movement (Motion 75%, 100%)",
+            max(ratios) < 0.35, "  ".join(f"{r:.2f}" for r in ratios))
 
 print("\nSTABILITY & SAFETY")
 worst = 0.0

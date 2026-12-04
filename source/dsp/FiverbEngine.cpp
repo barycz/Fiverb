@@ -64,18 +64,24 @@ void Engine::prepare (double sampleRate, int /*maxBlockSize*/)
     smoothCoeff = 1.0f - std::exp (-(float) kSubBlock / (0.12f * fsF));
 
     auto ms = [this] (float m) { return (int) std::ceil (m * 0.001f * fsF); };
-    const int modHeadroom = (int) std::ceil (2.0f * 61.0f * fsF / 48000.0f) + 8;
+
+    // Size the buffers from the largest values the mapping can produce (Cathedral, Near,
+    // Breathing), so retuning mapDimensions() can never overrun a delay line.
+    Dimensions biggest; biggest.space = 1.0f; biggest.distance = 0.0f; biggest.motion = 1.0f;
+    const EngineSettings maxE = mapDimensions (biggest);
+    // Modulation stays within 0 .. 2 x depth (see processSubBlock).
+    const int modHeadroom = (int) std::ceil (2.0f * maxE.modDepthSamples48k * fsF / 48000.0f) + 8;
 
     for (int c = 0; c < 2; ++c)
     {
-        preDelay[c].prepare (ms (60.0f));
-        erLine[c].prepare (ms (130.0f));
+        preDelay[c].prepare (ms (maxE.preDelayMs + 5.0f));
+        erLine[c].prepare (ms (maxE.erWindowMs + 5.0f));
         for (int k = 0; k < kDiffusers; ++k) diffuser[c][k].prepare (ms (16.0f));
         for (int k = 0; k < 2; ++k)          erDiffuser[c][k].prepare (ms (5.0f));
     }
 
     for (int i = 0; i < kLines; ++i)
-        lines[i].prepare (ms (kLineMs[i] * 1.75f) + modHeadroom);
+        lines[i].prepare (ms (kLineMs[i] * maxE.sizeScale * 1.02f) + modHeadroom);
 
     // Deterministic early-reflection pattern, different for left and right.
     for (int c = 0; c < 2; ++c)
@@ -90,11 +96,11 @@ void Engine::prepare (double sampleRate, int /*maxBlockSize*/)
         }
     }
 
+    // Every modulator runs at its own, unrelated rate so nothing lines up into a pattern.
     for (int i = 0; i < kLines; ++i)
-    {
-        lfoPhase[i]   = 2.0f * kPi * std::fmod (0.618034f * (float) i, 1.0f);
-        lfoRateMul[i] = 0.71f + 0.58f * std::fmod (0.381966f * (float) (i * 7 + 3), 1.0f);
-    }
+        delayModRate[i] = 0.71f + 0.58f * std::fmod (0.381966f * (float) (i * 7 + 3), 1.0f);
+    for (int p = 0; p < kSwirlPairs; ++p)
+        swirlRate[p] = 0.62f + 0.5f * std::fmod (0.618034f * (float) (p * 5 + 2), 1.0f);
 
     reset();
 }
@@ -106,10 +112,17 @@ void Engine::reset()
         preDelay[c].reset(); erLine[c].reset();
         for (auto& d : diffuser[c])   d.reset();
         for (auto& d : erDiffuser[c]) d.reset();
-        erTone[c].reset(); wetLowCut[c].reset(); wetShelf[c].reset(); dryLp[c].reset();
+        erTone[c].reset(); wetLowCut[c].reset(); wetShelf[c].reset(); wetHighShelf[c].reset(); dryLp[c].reset();
     }
-    for (int i = 0; i < kLines; ++i) { lines[i].reset(); absorb[i].reset(); drift[i] = driftTarget[i] = 0.0f; }
+    for (int i = 0; i < kLines; ++i) { lines[i].reset(); absorb[i].reset(); }
+
+    // Deterministic, so every instance (and every render) sounds the same.
     rng.state = 0x2545F491u;
+    for (int i = 0; i < kLines; ++i)
+        delayMod[i].reset (rng, std::fmod (0.618034f * (float) i, 1.0f));
+    for (int p = 0; p < kSwirlPairs; ++p)
+        swirlMod[p].reset (rng, std::fmod (0.381966f * (float) p, 1.0f));
+    snapMotion = true;
     firstBlock = true;
 }
 
@@ -160,6 +173,7 @@ void Engine::updateSettings (bool snap)
         erTone[c].set (e.erToneHz, fsF);
         wetLowCut[c].setHighpass (e.wetLowCutHz, 0.707f, fsF);
         wetShelf[c].setLowShelf (250.0f, e.wetLowShelfDb, fsF);
+        wetHighShelf[c].setHighShelf (4500.0f, e.wetHighShelfDb, fsF);
         dryLp[c].set (7000.0f, fsF);
     }
 
@@ -198,6 +212,7 @@ void Engine::updateSettings (bool snap)
     wetGain.setTarget (wet, n, snap);
     erGain.setTarget (e.erGain, n, snap);
     tailNorm.setTarget (e.tailNorm, n, snap);
+    tiltTrim.setTarget (detail::dbToGain (e.wetTiltTrimDb), n, snap);
     dryAir.setTarget (e.dryAirAmount, n, snap);
 }
 
@@ -227,17 +242,35 @@ void Engine::processSubBlock (const float* inL, const float* inR, float* outL, f
     const auto& e = settings;
     const float sPerMs = fsF * 0.001f;
 
-    // Slow random drift for Motion, updated once per sub-block.
-    const float driftAlpha = 1.0f - std::exp (-(float) kSubBlock * 2.0f * e.modRateHz / fsF);
+    // ---- Motion modulators, advanced once per sub-block and ramped per sample ---------
+    // Delay modulation: each line follows its own smooth random curve. Subtracting the mean
+    // across the lines balances them: whenever some lines glide sharp, others glide flat by
+    // the same amount, so the tail spreads into a chorus-like cloud around the true pitch
+    // instead of the whole sound wobbling up and down like a vibrato.
+    // The offset is scaled and clipped to -1..+1, so the modulation depth * (1 + offset) stays
+    // within 0 .. 2 x depth. The clip is reached in fewer than 1 in 1000 sub-blocks.
+    const float step = e.modRateHz * (float) n / fsF;
+    float r[kLines], mean = 0.0f;
     for (int i = 0; i < kLines; ++i)
     {
-        drift[i] += (driftTarget[i] - drift[i]) * driftAlpha;
-        if (std::abs (driftTarget[i] - drift[i]) < 0.1f)
-            driftTarget[i] = rng.next();
+        r[i] = delayMod[i].advance (step * delayModRate[i], rng);
+        mean += r[i];
     }
+    mean /= (float) kLines;
+    for (int i = 0; i < kLines; ++i)
+        lineMod[i].setTarget (std::clamp (0.8f * (r[i] - mean), -1.0f, 1.0f), n, snapMotion);
 
-    const float phaseInc = 2.0f * kPi * e.modRateHz / fsF;
-    const float rnd = e.modRandom;
+    // Swirl: rotation angle per line pair, also smooth random. Ramping cos and sin linearly
+    // between sub-blocks keeps their combined length <= 1, so the rotation can only ever lose
+    // a hair of energy, never add it: the loop stays stable however fast Motion moves.
+    const float swirlStep = e.swirlRateHz * (float) n / fsF;
+    for (int p = 0; p < kSwirlPairs; ++p)
+    {
+        const float a = e.swirlRad * swirlMod[p].advance (swirlStep * swirlRate[p], rng);
+        swirlCos[p].setTarget (std::cos (a), n, snapMotion);
+        swirlSin[p].setTarget (std::sin (a), n, snapMotion);
+    }
+    snapMotion = false;
 
     float x[kLines], y[kLines];
 
@@ -284,9 +317,7 @@ void Engine::processSubBlock (const float* inL, const float* inR, float* outL, f
         const float depth = modDepth.next();
         for (int i = 0; i < kLines; ++i)
         {
-            lfoPhase[i] += phaseInc * lfoRateMul[i];
-            if (lfoPhase[i] > 2.0f * kPi) lfoPhase[i] -= 2.0f * kPi;
-            const float mod = depth * (1.0f + (1.0f - rnd) * std::sin (lfoPhase[i]) + rnd * drift[i]);
+            const float mod = depth * (1.0f + lineMod[i].next());
             x[i] = lines[i].read (lineLength[i].next() + mod);
             y[i] = absorb[i].process (x[i]) * lineGain[i].next();
         }
@@ -299,6 +330,16 @@ void Engine::processSubBlock (const float* inL, const float* inR, float* outL, f
         }
         tail[0] *= 0.25f;
         tail[1] *= 0.25f;
+
+        // Swirl: rotate line i against line kLines-1-i. These pairs are not among the
+        // butterfly's own pairs, so the rotation genuinely reshuffles the network.
+        for (int p = 0; p < kSwirlPairs; ++p)
+        {
+            const float c = swirlCos[p].next(), sn = swirlSin[p].next();
+            const float a = y[p], b = y[kLines - 1 - p];
+            y[p]              = c * a - sn * b;
+            y[kLines - 1 - p] = sn * a + c * b;
+        }
 
         // Variable-angle butterfly network: orthogonal for every angle.
         for (int h = 1; h < kLines; h <<= 1)
@@ -314,13 +355,13 @@ void Engine::processSubBlock (const float* inL, const float* inR, float* outL, f
             lines[i].push (y[i] + 0.25f * (dif[0] + kWalsh.inR[i] * dif[1]));
 
         // ---- Output ----------------------------------------------------------------
-        const float tn = tailNorm.next(), eg = erGain.next(), wg = wetGain.next();
+        const float tn = tailNorm.next(), eg = erGain.next(), wg = wetGain.next() * tiltTrim.next();
         const float dg = dryGain.next(), air = dryAir.next();
         float out[2];
         for (int c = 0; c < 2; ++c)
         {
             float wet = tail[c] * tn + er[c] * eg;
-            wet = wetShelf[c].process (wetLowCut[c].process (wet)) * wg;
+            wet = wetHighShelf[c].process (wetShelf[c].process (wetLowCut[c].process (wet))) * wg;
             const float lp = dryLp[c].process (in[c]);
             const float dry = in[c] + air * (lp - in[c]);
             out[c] = dry * dg + wet;

@@ -7,6 +7,10 @@
 //        └─ pre-delay ─┬─ early reflections (tapped delay, diffused, toned) ──┐      │
 //                      └─ input diffuser (4 allpasses / ch) ─ 16-line FDN ────┴─ wet EQ ─ wet gain ─┴─> out
 //
+// Motion moves the FDN in two ways: smooth random modulation of the line lengths (balanced
+// so the tail's overall pitch stays put), and "swirl", a smoothly varying rotation inside the
+// mixing network that changes level rather than pitch.
+//
 // The FDN mixes its 16 lines with a fast Walsh-Hadamard-style butterfly network whose
 // rotation angle is variable. Every rotation is orthogonal, so the loop stays lossless
 // (and therefore stable) at any Texture setting; decay comes only from the per-line
@@ -85,16 +89,25 @@ private:
     std::array<Ramp, kLines> lineLength;   // samples, without modulation bias
     std::array<Ramp, kLines> lineGain;     // low-frequency loop gain (from RT60)
     std::array<ShelfFilter, kLines> absorb;
-    std::array<float, kLines> lfoPhase {};
-    std::array<float, kLines> lfoRateMul {};
-    std::array<float, kLines> drift {}, driftTarget {};
-    Rng rng;
     float cosA = 0.7071f, sinA = 0.7071f;
+
+    // Motion: smooth random delay modulation, balanced across the lines (see processSubBlock)
+    Rng rng;
     Ramp modDepth;
+    std::array<SmoothRandom, kLines> delayMod;
+    std::array<float, kLines> delayModRate {};  // per-line rate multiplier
+    std::array<Ramp, kLines> lineMod;           // balanced offset, in units of modDepth
+
+    // Motion: swirl, a smoothly varying rotation between line pairs (i, kLines-1-i)
+    static constexpr int kSwirlPairs = kLines / 2;
+    std::array<SmoothRandom, kSwirlPairs> swirlMod;
+    std::array<float, kSwirlPairs> swirlRate {};
+    std::array<Ramp, kSwirlPairs> swirlCos, swirlSin;
+    bool snapMotion = true;
 
     // Wet EQ + levels
-    Biquad wetLowCut[2], wetShelf[2];
-    Ramp dryGain, wetGain, erGain, dryAir, tailNorm;
+    Biquad wetLowCut[2], wetShelf[2], wetHighShelf[2];
+    Ramp dryGain, wetGain, erGain, dryAir, tailNorm, tiltTrim;
     OnePoleLowpass dryLp[2];
 };
 

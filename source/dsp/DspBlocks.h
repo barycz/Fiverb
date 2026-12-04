@@ -156,6 +156,20 @@ struct Biquad
         a2 = ((A + 1) + (A - 1) * c - sq) / a0;
     }
 
+    void setHighShelf (float f, float gainDb, float fs)
+    {
+        const float A = std::pow (10.0f, gainDb / 40.0f);
+        const float w = 2.0f * kPi * f / fs, c = std::cos (w), sn = std::sin (w);
+        const float al = sn / 2.0f * std::sqrt (2.0f); // shelf slope S = 1
+        const float sq = 2.0f * std::sqrt (A) * al;
+        const float a0 = (A + 1) - (A - 1) * c + sq;
+        b0 = A * ((A + 1) + (A - 1) * c + sq) / a0;
+        b1 = -2 * A * ((A - 1) + (A + 1) * c) / a0;
+        b2 = A * ((A + 1) + (A - 1) * c - sq) / a0;
+        a1 = 2 * ((A - 1) - (A + 1) * c) / a0;
+        a2 = ((A + 1) - (A - 1) * c - sq) / a0;
+    }
+
     float process (float x)
     {
         const float y = b0 * x + s1;
@@ -175,6 +189,42 @@ struct Rng
     {
         state ^= state << 13; state ^= state >> 17; state ^= state << 5;
         return (float) (state & 0xFFFFFF) / 8388607.5f - 1.0f;
+    }
+};
+
+// Smooth random curve for modulation: a Catmull-Rom spline through random points in -1..1,
+// one new point per unit of `t`. Continuous in value and in slope, so a delay it modulates
+// glides in pitch and never jumps; and it never repeats, so it never settles into a vibrato.
+// Overshoots the points slightly (|value| stays below ~1.25).
+struct SmoothRandom
+{
+    float p[4] {};
+    float t = 0;
+
+    void reset (Rng& r, float phase)
+    {
+        for (auto& v : p) v = r.next();
+        t = phase;
+    }
+
+    // Advance by dt (in points) and return the new value.
+    float advance (float dt, Rng& r)
+    {
+        t += dt;
+        while (t >= 1.0f)
+        {
+            t -= 1.0f;
+            p[0] = p[1]; p[1] = p[2]; p[2] = p[3]; p[3] = r.next();
+        }
+        return value();
+    }
+
+    float value() const
+    {
+        const float c1 = 0.5f * (p[2] - p[0]);
+        const float c2 = p[0] - 2.5f * p[1] + 2.0f * p[2] - 0.5f * p[3];
+        const float c3 = 0.5f * (p[3] - p[0]) + 1.5f * (p[1] - p[2]);
+        return ((c3 * t + c2) * t + c1) * t + p[1];
     }
 };
 

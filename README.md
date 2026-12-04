@@ -68,18 +68,25 @@ function, `mapDimensions()` in `source/dsp/Dimensions.h` — that is the file to
 
 ## How the engine works
 
-- **Space** scales the delay network (room size), the decay time (0.2 s → 10 s), the spread of the
-  early reflections and the base pre-delay. Loudness is normalised so a bigger room feels bigger
-  without jumping out in level.
+- **Space** scales the delay network (room size), the decay time (0.2 s → 19 s), the spread of the
+  early reflections and the base pre-delay. The upper half of the range keeps growing past a
+  classic cathedral into an enormous stone space; the lower half is one plain exponential curve.
+  Loudness is normalised so a bigger room feels bigger without jumping out in level.
 - **Surface** sets frequency-dependent absorption inside the feedback loop (high frequencies die
-  faster on velvet), plus a warm low shelf or a clean low-cut on the reverb. The mid-range decay
+  faster on velvet), plus a warm low shelf on the reverb towards Velvet. Past the middle towards
+  Glass, the whole tail tilts: a low-cut and a low shelf thin out the lows, a high shelf opens the
+  top, and a matching trim keeps the brighter tail from also getting louder. The mid-range decay
   time is held constant, so Surface changes colour, not length.
 - **Distance** balances dry against reverb, shortens the pre-delay as you move away, shifts the
   early/late balance and adds a little air loss to the dry sound.
 - **Texture** controls diffusion and, uniquely, the mixing angle of the feedback network: a fully
   dense Hadamard mix for Mist, a sparse rotation for Gravel. Every angle is orthogonal, so the
   reverb is stable at any setting.
-- **Motion** modulates the delay lines with slow sine LFOs and random drift. A tiny floor of
+- **Motion** moves the tail in two ways, both smooth random curves (a regular LFO reads as
+  vibrato). The delay lines drift slowly out of tune, balanced across all 16 so the tail as a whole
+  never goes sharp or flat: it blooms into a chorus around the true pitch. And *swirl*, a rotation
+  inside the mixing network, keeps changing which lines feed which; it moves level rather than
+  pitch, so it carries most of the motion towards Breathing without any wobble. A tiny floor of
   movement at Frozen prevents metallic ringing without being audible as pitch movement.
 
 Honest coupling: a bigger space is a little darker (air absorption) and puts you a little farther
@@ -95,18 +102,22 @@ python tests\measure.py build\Release\fiverb_render.exe
 (`pip install numpy scipy` first.) The script renders impulse responses and test signals and
 checks, for each dimension, that the property it promises changes monotonically and audibly:
 RT60 for Space, spectral centroid and HF/LF decay ratio for Surface, direct-to-reverb ratio and
-pre-delay for Distance, echo density for Texture, pitch spread for Motion. It also checks all 16
-extreme corners (at maximum distance) for stability, full-automation stress for clicks, and sample-rate independence.
+pre-delay for Distance, echo density for Texture, movement (frequency spread of a steady tone) for
+Motion, and that Motion moves without vibrato: tracked over half-second windows, the tone's pitch
+must not sway by more than 35% of its spread (a plain vibrato scores about 100%). It also checks
+all 16 extreme corners (at maximum distance) for stability, full-automation stress for clicks, and
+sample-rate independence.
 
 Current results (48 kHz):
 
 | Check | Closet/Velvet/Near/Mist/Frozen → … → Cathedral/Glass/Far/Gravel/Breathing |
 |---|---|
-| RT60 (s) | 0.18 · 0.38 · 0.93 · 2.6 · 7.7 |
-| Tail brightness (Hz) | 684 · 3400 · 4550 · 5200 · 5660 |
-| Direct-to-reverb (dB) | 21 · 15.6 · 9.7 · 3.5 · −3.2 |
-| Echo density | 0.93 · 0.88 · 0.77 · 0.61 · 0.40 |
-| Pitch movement (Hz on a 1 kHz tone) | 0.14 · 0.22 · 1.9 · 3.8 · 4.6 |
+| RT60 (s) | 0.17 · 0.36 · 0.95 · 2.9 · 14.7 |
+| Tail brightness (Hz) | 705 · 3260 · 4370 · 5300 · 6510 |
+| Direct-to-reverb (dB) | 21 · 15.5 · 9.8 · 3.5 · −3.1 |
+| Echo density | 0.95 · 0.88 · 0.79 · 0.67 · 0.42 |
+| Movement (Hz on a 1 kHz tone) | 0.14 · 0.55 · 1.7 · 3.3 · 7.6 |
+| Slow pitch drift ÷ movement (Motion 75%, 100%) | 0.27 · 0.20 |
 
 ## Parameters for automation
 
