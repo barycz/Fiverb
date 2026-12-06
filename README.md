@@ -42,6 +42,10 @@ Outputs:
   `C:\Program Files\Common Files\VST3\` and rescan in your DAW.
 - Standalone app: `build\Fiverb_artefacts\Release\Standalone\Fiverb.exe`
 
+The window shows which build you are running under the tagline: the version from
+`CMakeLists.txt` and the git commit it was built from, e.g. `v0.1.0 · f4c1e30`. A build with
+uncommitted changes adds `-dirty`. The commit is read again on every build.
+
 You can also just open the folder in Visual Studio (*File → Open → Folder*) and let it pick up
 `CMakeLists.txt`.
 
@@ -59,6 +63,8 @@ source/
 tests/
   render.cpp            offline renderer (no host needed)
   measure.py            checks that every control does what it promises
+cmake/
+  GitInfo.cmake         writes the git commit into the build, for the interface
 docs/
   screenshot.png        the interface, as shown above
 ```

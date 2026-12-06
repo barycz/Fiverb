@@ -2,6 +2,8 @@
 #include "Presets.h"
 #include "ui/Icons.h"
 
+#include "GitInfo.h" // generated at build time by cmake/GitInfo.cmake
+
 namespace fiverb::ui
 {
 
@@ -22,6 +24,17 @@ juce::Font font (float height, bool bold, float kerning)
 static juce::Font monoFont (float height)
 {
     return juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), height, juce::Font::plain));
+}
+
+// "v0.1.0 · f4c1e30", plus "-dirty" when built with uncommitted changes, so a development
+// build always says exactly which source it came from. Just the version without git.
+static juce::String buildString()
+{
+    juce::String s = juce::String ("v") + JucePlugin_VersionString;
+    const juce::String commit (FIVERB_GIT_COMMIT);
+    if (commit.isNotEmpty())
+        s << juce::String::fromUTF8 (" \xc2\xb7 ") << commit << (FIVERB_GIT_DIRTY ? "-dirty" : "");
+    return s;
 }
 
 static float textWidth (const juce::Font& f, const juce::String& s)
@@ -355,9 +368,15 @@ void FiverbEditor::Content::paint (juce::Graphics& g)
         draw ("v", colours::accent);
         draw ("erb", colours::text);
 
+        // Tagline, with the build underneath: version and the git commit it was made from.
+        const auto text = line.withX (x + 12.0f).withWidth (220);
         g.setFont (font (12.0f));
         g.setColour (colours::muted);
-        g.drawText ("reverb in five dimensions", line.withX (x + 12.0f).withWidth (220), juce::Justification::centredLeft, false);
+        g.drawText ("reverb in five dimensions", text.translated (0.0f, -7.0f), juce::Justification::centredLeft, false);
+
+        g.setFont (font (10.5f));
+        g.setColour (colours::muted.withAlpha (0.6f));
+        g.drawText (buildString(), text.translated (0.0f, 8.0f), juce::Justification::centredLeft, false);
     }
 
     // Footer: the room, in words.

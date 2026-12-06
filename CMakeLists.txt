@@ -54,6 +54,17 @@ target_sources(Fiverb PRIVATE
     source/Presets.h
     source/ui/Icons.h)
 
+# The git commit the build was made from, shown in the interface next to the version.
+# Refreshed on every build, so it never goes stale between configures.
+set(FIVERB_GIT_INFO "${CMAKE_BINARY_DIR}/generated/GitInfo.h")
+add_custom_target(fiverb_git_info
+    COMMAND "${CMAKE_COMMAND}" -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${FIVERB_GIT_INFO}
+            -P "${CMAKE_SOURCE_DIR}/cmake/GitInfo.cmake"
+    BYPRODUCTS "${FIVERB_GIT_INFO}"
+    COMMENT "Reading the git commit")
+add_dependencies(Fiverb fiverb_git_info)
+target_include_directories(Fiverb PRIVATE "${CMAKE_BINARY_DIR}/generated")
+
 target_compile_definitions(Fiverb PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
