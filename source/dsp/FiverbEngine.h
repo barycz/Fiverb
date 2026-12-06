@@ -5,7 +5,10 @@
 // Signal flow
 //   in ──┬─────────────────────────────────────────── dry (gain, "air" low-pass) ──┐
 //        └─ pre-delay ─┬─ early reflections (tapped delay, diffused, toned) ──┐      │
-//                      └─ input diffuser (4 allpasses / ch) ─ 16-line FDN ────┴─ wet EQ ─ wet gain ─┴─> out
+//                      └─ input diffuser (4+4 allpasses / ch) ─ 16-line FDN ──┴─ wet EQ ─ wet gain ─┴─> out
+//
+// Towards Mist, extra allpass stages (the "+4", and three more on the early reflections)
+// smear single reflections into a smooth swell; they shrink to nothing towards Gravel.
 //
 // Motion moves the FDN in two ways: smooth random modulation of the line lengths (balanced
 // so the tail's overall pitch stays put), and "swirl", a smoothly varying rotation inside the
@@ -30,6 +33,8 @@ public:
     static constexpr int kLines = 16;
     static constexpr int kErTaps = 24;
     static constexpr int kDiffusers = 4;
+    static constexpr int kMistDiffusers = 4;
+    static constexpr int kErMistDiffusers = 3;
 
     void prepare (double sampleRate, int maxBlockSize);
     void reset();
@@ -78,11 +83,16 @@ private:
     std::array<Ramp, kErTaps> erTapGain[2];
     Ramp erWindowSamples;
     Allpass erDiffuser[2][2];
+    Allpass erMistDiffuser[2][kErMistDiffusers];   // extra smearing towards Mist
     OnePoleLowpass erTone[2];
 
     // Input diffuser
     Allpass diffuser[2][kDiffusers];
+    Allpass mistDiffuser[2][kMistDiffusers];       // extra smearing towards Mist
     Ramp diffuserScale;
+    // Lengths of the Mist stages, in whole samples whenever the controls are still (see updateSettings)
+    std::array<Ramp, kMistDiffusers> mistLen[2];
+    std::array<Ramp, kErMistDiffusers> erMistLen[2];
 
     // FDN
     DelayLine lines[kLines];

@@ -81,7 +81,9 @@ function, `mapDimensions()` in `source/dsp/Dimensions.h` — that is the file to
   early/late balance and adds a little air loss to the dry sound.
 - **Texture** controls diffusion and, uniquely, the mixing angle of the feedback network: a fully
   dense Hadamard mix for Mist, a sparse rotation for Gravel. Every angle is orthogonal, so the
-  reverb is stable at any setting.
+  reverb is stable at any setting. Towards Mist, extra diffusion stages smear the individual
+  early reflections and the first echoes into one smooth swell, so no single reflection clicks
+  out of the onset; they fade away towards Gravel, which keeps its distinct echoes.
 - **Motion** moves the tail in two ways, both smooth random curves (a regular LFO reads as
   vibrato). The delay lines drift slowly out of tune, balanced across all 16 so the tail as a whole
   never goes sharp or flat: it blooms into a chorus around the true pitch. And *swirl*, a rotation
@@ -102,7 +104,8 @@ python tests\measure.py build\Release\fiverb_render.exe
 (`pip install numpy scipy` first.) The script renders impulse responses and test signals and
 checks, for each dimension, that the property it promises changes monotonically and audibly:
 RT60 for Space, spectral centroid and HF/LF decay ratio for Surface, direct-to-reverb ratio and
-pre-delay for Distance, echo density for Texture, movement (frequency spread of a steady tone) for
+pre-delay for Distance, echo density for Texture (and that Mist is smooth from the very first
+reflection: no single click sticks out of the onset), movement (frequency spread of a steady tone) for
 Motion, and that Motion moves without vibrato: tracked over half-second windows, the tone's pitch
 must not sway by more than 35% of its spread (a plain vibrato scores about 100%). It also checks
 all 16 extreme corners (at maximum distance) for stability, full-automation stress for clicks, and
@@ -112,12 +115,13 @@ Current results (48 kHz):
 
 | Check | Closet/Velvet/Near/Mist/Frozen → … → Cathedral/Glass/Far/Gravel/Breathing |
 |---|---|
-| RT60 (s) | 0.17 · 0.36 · 0.95 · 2.9 · 14.7 |
-| Tail brightness (Hz) | 705 · 3260 · 4370 · 5300 · 6510 |
-| Direct-to-reverb (dB) | 21 · 15.5 · 9.8 · 3.5 · −3.1 |
-| Echo density | 0.95 · 0.88 · 0.79 · 0.67 · 0.42 |
-| Movement (Hz on a 1 kHz tone) | 0.14 · 0.55 · 1.7 · 3.3 · 7.6 |
-| Slow pitch drift ÷ movement (Motion 75%, 100%) | 0.27 · 0.20 |
+| RT60 (s) | 0.17 · 0.36 · 0.94 · 2.9 · 14.8 |
+| Tail brightness (Hz) | 942 · 3450 · 4460 · 5330 · 6520 |
+| Direct-to-reverb (dB) | 21 · 15.5 · 9.7 · 3.5 · −3.1 |
+| Echo density | 1.01 · 0.91 · 0.78 · 0.63 · 0.42 |
+| Onset grain at Mist, noise = 3 (Space 25%, 50%, 80%) | 3.01 · 3.05 · 3.08 |
+| Movement (Hz on a 1 kHz tone) | 0.14 · 0.78 · 1.2 · 3.5 · 7.0 |
+| Slow pitch drift ÷ movement (Motion 75%, 100%) | 0.31 · 0.14 |
 
 ## Parameters for automation
 

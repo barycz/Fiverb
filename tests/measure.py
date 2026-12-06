@@ -110,6 +110,23 @@ def slow_pitch_drift(x, fs=FS):
     return float(np.std(cents))
 
 
+def onset_grain(ir, fs=FS):
+    """How much single reflections stick out of the first 150 ms of the reverb: kurtosis of
+    the (>1 kHz) impulse response divided by its own 20 ms envelope. Smooth, noise-like
+    diffusion scores 3 (Gaussian); distinct clicks and echoes push it up."""
+    sos = signal.butter(4, 1000, btype="high", fs=fs, output="sos")
+    onset = int(np.argmax(np.abs(ir).max(axis=1) > 1e-4))
+    w = np.hanning(int(0.02 * fs) + 1)
+    w /= w.sum()
+    k = []
+    for c in (0, 1):
+        x = signal.sosfilt(sos, ir[:, c])[onset:onset + int(0.15 * fs)]
+        env = np.sqrt(np.maximum(0.0, signal.convolve(x ** 2, w, mode="same"))) + 1e-20
+        z = x / env
+        k.append(np.mean(z ** 4) / np.mean(z ** 2) ** 2)
+    return float(np.mean(k))
+
+
 def drr_db(ir, fs=FS):
     x = ir.mean(axis=1)
     n = int(0.0005 * fs)
@@ -164,6 +181,9 @@ check("pre-delay (ms) shrinks", [onset_ms(render(with_(distance=d))) for d in ST
 print("\nTEXTURE  Mist -> Gravel")
 irs = [render(with_(texture=t), seconds=3) for t in STEPS]
 check("echo density falls (sparser, grainier)", [echo_density(x) for x in irs], increasing=False, min_range=0.15)
+grain = [onset_grain(render(with_(texture=0.0, space=s), seconds=1)) for s in (0.25, 0.5, 0.8)]
+check_bound("Mist is a smooth swell from the start: onset grain < 3.5 (noise = 3; Space 25/50/80%)",
+            max(grain) < 3.5, "  ".join(f"{g:.2f}" for g in grain))
 
 print("\nMOTION  Frozen -> Breathing")
 xs = [render(with_(motion=m, space=0.7), sig="sine", seconds=6) for m in STEPS]

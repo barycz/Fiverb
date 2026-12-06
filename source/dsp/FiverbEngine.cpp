@@ -24,6 +24,19 @@ namespace
 
     constexpr float kErDiffuserMs[2][2] = { { 1.31f, 2.93f }, { 1.73f, 3.37f } };
 
+    // Extra smearing stages towards Mist (full length at Mist, shrinking to nothing at Gravel).
+    // A Schroeder allpass passes a fraction of every input click straight through, so one
+    // stage can never fully hide a reflection; several in series bury it in the smear.
+    constexpr float kMistDiffuserMs[2][Engine::kMistDiffusers] = {
+        { 3.97f, 8.64f, 2.93f, 11.86f },
+        { 4.21f, 8.33f, 3.16f, 11.47f }
+    };
+    constexpr float kErMistDiffuserMs[2][Engine::kErMistDiffusers] = {
+        { 2.19f, 3.57f, 5.51f },
+        { 2.41f, 3.33f, 5.29f }
+    };
+    constexpr float kErMistGain = 0.55f;
+
     // Walsh sign patterns (rows of a 16x16 Hadamard matrix) — mutually orthogonal.
     inline float walsh (int row, int i)
     {
@@ -78,6 +91,8 @@ void Engine::prepare (double sampleRate, int /*maxBlockSize*/)
         erLine[c].prepare (ms (maxE.erWindowMs + 5.0f));
         for (int k = 0; k < kDiffusers; ++k) diffuser[c][k].prepare (ms (16.0f));
         for (int k = 0; k < 2; ++k)          erDiffuser[c][k].prepare (ms (5.0f));
+        for (auto& d : mistDiffuser[c])      d.prepare (ms (13.0f));
+        for (auto& d : erMistDiffuser[c])    d.prepare (ms (7.0f));
     }
 
     for (int i = 0; i < kLines; ++i)
@@ -112,6 +127,8 @@ void Engine::reset()
         preDelay[c].reset(); erLine[c].reset();
         for (auto& d : diffuser[c])   d.reset();
         for (auto& d : erDiffuser[c]) d.reset();
+        for (auto& d : mistDiffuser[c])   d.reset();
+        for (auto& d : erMistDiffuser[c]) d.reset();
         erTone[c].reset(); wetLowCut[c].reset(); wetShelf[c].reset(); wetHighShelf[c].reset(); dryLp[c].reset();
     }
     for (int i = 0; i < kLines; ++i) { lines[i].reset(); absorb[i].reset(); }
@@ -177,7 +194,21 @@ void Engine::updateSettings (bool snap)
         dryLp[c].set (7000.0f, fsF);
     }
 
-    diffuserScale.setTarget (0.35f + 0.65f * std::min (1.0f, e.sizeScale), n, snap);
+    const float dScale = 0.35f + 0.65f * std::min (1.0f, e.sizeScale);
+    diffuserScale.setTarget (dScale, n, snap);
+
+    // The Mist stages are rounded to whole samples: a fractional read inside an allpass's
+    // feedback is interpolated on every trip round it, which would dull the top end
+    // (-3 dB at 16 kHz with seven stages). Only while Space or Texture is moving does a
+    // length glide between two whole samples, which keeps automation smooth.
+    const float mistMs = e.mistSmear * dScale * sPerMs;
+    for (int c = 0; c < 2; ++c)
+    {
+        for (int k = 0; k < kMistDiffusers; ++k)
+            mistLen[c][k].setTarget (std::round (kMistDiffuserMs[c][k] * mistMs), n, snap);
+        for (int k = 0; k < kErMistDiffusers; ++k)
+            erMistLen[c][k].setTarget (std::round (kErMistDiffuserMs[c][k] * mistMs), n, snap);
+    }
 
     // FDN: loop gains from RT60, absorption shelves from the HF/LF decay ratio.
     const float depth = e.modDepthSamples48k * fsF / 48000.0f;
@@ -289,6 +320,7 @@ void Engine::processSubBlock (const float* inL, const float* inR, float* outL, f
 
         // ---- Early reflections -----------------------------------------------------
         const float win = erWindowSamples.next();
+        const float dScale = diffuserScale.next();
         float er[2];
         for (int c = 0; c < 2; ++c)
         {
@@ -299,17 +331,20 @@ void Engine::processSubBlock (const float* inL, const float* inR, float* outL, f
                 acc += erTapGain[c][k].next() * erLine[c].read (erFrac[c][k] * win);
             for (int k = 0; k < 2; ++k)
                 acc = erDiffuser[c][k].process (acc, kErDiffuserMs[c][k] * sPerMs, e.erDiffusion);
+            for (int k = 0; k < kErMistDiffusers; ++k)
+                acc = erMistDiffuser[c][k].process (acc, erMistLen[c][k].next(), kErMistGain * e.mistSmear);
             er[c] = erTone[c].process (acc);
         }
 
         // ---- Input diffuser --------------------------------------------------------
-        const float dScale = diffuserScale.next();
         float dif[2];
         for (int c = 0; c < 2; ++c)
         {
             float v = pre[c];
             for (int k = 0; k < kDiffusers; ++k)
                 v = diffuser[c][k].process (v, kDiffuserMs[c][k] * sPerMs * dScale, e.diffusion);
+            for (int k = 0; k < kMistDiffusers; ++k)
+                v = mistDiffuser[c][k].process (v, mistLen[c][k].next(), e.diffusion * e.mistSmear);
             dif[c] = v;
         }
 

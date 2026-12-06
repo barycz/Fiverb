@@ -51,6 +51,7 @@ struct EngineSettings
     float erDiffusion;    // allpass gain smearing the early reflections
     float mixAngle;       // FDN butterfly rotation: pi/4 = fully dense, smaller = sparser
     float erSparsity;     // 0 = many soft taps, 1 = few strong taps
+    float mistSmear;      // 0..1: extra smearing stages towards Mist (their length and strength)
 
     // Motion
     float modDepthSamples48k; // delay modulation depth, in samples at 48 kHz (moves pitch)
@@ -122,6 +123,11 @@ inline EngineSettings mapDimensions (Dimensions in)
     e.erDiffusion = 0.55f * (1.0f - t);
     e.mixAngle    = 0.78539816f * (1.0f - 0.62f * t);
     e.erSparsity  = t;
+    // Towards Mist, extra diffusion stages smear the individual early reflections and the
+    // first echoes of the delay network into one smooth swell, so no single reflection
+    // stands out as a click. Squared, so the effect is concentrated at the Mist end; at
+    // Gravel the stages shrink to nothing and change nothing.
+    e.mistSmear   = (1.0f - t) * (1.0f - t);
 
     // ---- MOTION: Frozen -> Breathing -----------------------------------------------------
     // Two kinds of movement, both smooth random (never a regular LFO, which reads as vibrato):
